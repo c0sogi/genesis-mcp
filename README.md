@@ -2,142 +2,87 @@
 
 # Genesis MCP Server
 
-A Model Context Protocol (MCP) server for Genesis World simulations with visualization support.
+This is a modernized local MCP server for Genesis World. The upstream project was a small
+FastMCP bridge, and this version updates it for the current Genesis World 1.x API, where
+simulations are built around `gs.init()`, `gs.Scene`, `scene.add_entity(...)`, `scene.build()`,
+and `scene.step()`.
 
-## Quick Start
-
-For the fastest way to get started with visualization:
-
-```bash
-# Run the simplified setup script (only installs what's needed)
-./setup.sh
-
-# Run the stdio client (opens a visualization window)
-./examples/stdio_client.py
-```
-
-This will directly start a Genesis World simulation with visualization using stdio transport.
-
-## Transport Method: stdio
-
-This server uses **stdio transport** which is required for Genesis World visualization features.
-The visualization components require a local runtime and cannot work over network transports.
+The most important implementation change is that simulation code now runs in an isolated
+subprocess instead of being executed inside the MCP server process. That keeps Genesis global
+state, viewers, backend initialization, and JIT cache behavior from poisoning the long-running
+MCP server.
 
 ## Setup
 
-### Prerequisites
-
-- Python 3.8+
-- uv package manager (`pip install uv`)
-- npm (optional, for MCP Inspector)
-
-### Installation
-
-#### Linux/macOS
+The project uses `uv`. The local `.python-version` is set to Python 3.12, and the project
+declares PyTorch so that `uv run genesis-mcp` can recreate a usable environment instead of
+discarding a manual PyTorch install during sync.
 
 ```bash
-# Clone the repository
-git clone https://github.com/username/genesis-mcp.git
-cd genesis-mcp
-
-# Run the setup script
 ./setup.sh
-
-# Activate the virtual environment
-source .venv/bin/activate
 ```
 
-#### Windows
-
-```powershell
-# Clone the repository
-git clone https://github.com/username/genesis-mcp.git
-cd genesis-mcp
-
-# Run the setup script
-setup.bat
-
-# Activate the virtual environment
-.venv\Scripts\activate.bat
-```
-
-### Manual Installation with uv
-
-If you prefer to install dependencies manually:
-
-1. Create a virtual environment:
-
-   ```bash
-   uv venv .venv
-   source .venv/bin/activate  # Linux/macOS
-   .venv\Scripts\activate.bat  # Windows
-   ```
-
-2. Install dependencies from lock file:
-
-   ```bash
-   uv pip install -r requirements.lock
-   uv pip install -e .
-   uv pip install genesis==0.2.1 --no-deps
-   ```
-
-3. Install MCP Inspector (optional):
-   ```bash
-   npm install -g @modelcontextprotocol/inspector@0.6.0
-   ```
-
-## Running the Server
-
-````bash
-# Run with stdio transport (required for visualization)
-./start.sh
-
-
-### Using with the MCP Inspector
-
-To use with the MCP Inspector for debugging:
+After setup, start the MCP server with stdio transport.
 
 ```bash
-# In one terminal, start the inspector
-mcp-inspector
-
-# In another terminal, start the server with stdio transport
-python server.py
-````
-
-Configure the MCP Inspector with:
-
-- Transport Type: STDIO
-- Command: python
-- Arguments: server.py
-
-## Available Resources
-
-### World Info
-
-Get information about Genesis World features:
-
-```
-world_info://{name}
+uv run genesis-mcp
 ```
 
-## Available Tools
+For MCP clients that accept a JSON-style server configuration, the command is:
 
-### Run Simulation
-
-Run a Genesis World simulation with provided code and parameters:
-
+```json
+{
+  "mcpServers": {
+    "genesis-world": {
+      "command": "uv",
+      "args": ["run", "genesis-mcp"],
+      "cwd": "<path-to-genesis-mcp>"
+    }
+  }
+}
 ```
-run_simulation
+
+If the client does not support `cwd`, use `uv --directory` instead:
+
+```json
+{
+  "mcpServers": {
+    "genesis-world": {
+      "command": "uv",
+      "args": ["--directory", "<path-to-genesis-mcp>", "run", "genesis-mcp"]
+    }
+  }
+}
 ```
 
-## MCP Client
+## Tools
 
-The repository includes stdio client for visualization:
+`get_genesis_info` reports whether `genesis` can be imported in the current environment, the
+installed version if available, and the curated current API workflow this server expects.
+
+`run_simulation` runs Python code in a subprocess. The code receives a `parameters` dictionary
+and an `output_dir` path. Assign structured data to `result` if you want it returned to the MCP
+client. Files written under `output_dir` are kept after the run.
+
+`run_basic_scene` runs a compact current-API scene with a falling box. It is meant as a smoke
+test for the local Genesis installation before trying heavier robot or rendering workloads.
+
+## Resources And Prompts
+
+The server exposes `world_info://overview`, `world_info://capabilities`, `world_info://api`, and
+`world_info://examples`. It also includes `basic_scene` and `franka_scene` prompts that generate
+current Genesis World scene code.
+
+## Example Client
+
+The example client starts the local stdio MCP server, lists tools, and runs `examples/genesis_example.py`.
 
 ```bash
-# Run a simulation with Genesis World visualization
-./examples/stdio_client.py
+uv run examples/stdio_client.py
 ```
 
-Happy hacking!
+## Notes
+
+This server can execute arbitrary local Python code through `run_simulation`. That is useful for
+agentic simulation work, but it should only be exposed to MCP clients and prompts you trust. The
+subprocess boundary protects the MCP server's own process state; it is not a security sandbox.

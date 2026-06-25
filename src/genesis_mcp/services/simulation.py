@@ -1,235 +1,443 @@
-"""Simulation service for Genesis World."""
+"""Simulation service for Genesis World MCP tools."""
 
-import inspect
+from __future__ import annotations
+
+import importlib
+import json
 import logging
+import os
+import subprocess
 import sys
-import traceback
-from io import StringIO
-from typing import Any, Dict, List, Optional, Tuple
+import tempfile
+import textwrap
+from pathlib import Path
+from typing import Any
 
-import genesis as gs
-from pydantic import BaseModel
-
-from src.genesis_mcp.models import SimulationResult
+from genesis_mcp.models import SimulationResult
 
 logger = logging.getLogger(__name__)
 
+RESULT_PREFIX = "__GENESIS_MCP_RESULT__="
+DEFAULT_TIMEOUT_SECONDS = 120
+
 
 class SimulationService:
-    """Service for running Genesis World simulations."""
-    
-    def __init__(self):
-        """Initialize the simulation service."""
-        self.gs = gs
-    
-    def run_simulation(self, code: str, parameters: Dict[str, Any] = None) -> SimulationResult:
-        """Run a Genesis World simulation from provided code.
-        
-        Args:
-            code: Python code that uses Genesis World
-            parameters: Optional parameters to pass to the simulation
-            
-        Returns:
-            SimulationResult with simulation results and logs
+    """Run Genesis World simulations outside the MCP server process."""
+
+    def __init__(
+        self,
+        python_executable: str | None = None,
+        default_timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.python_executable = python_executable or sys.executable
+        self.default_timeout_seconds = default_timeout_seconds
+
+    def run_simulation(
+        self,
+        code: str,
+        parameters: dict[str, Any] | None = None,
+        timeout_seconds: int | None = None,
+        cwd: str | None = None,
+        output_dir: str | None = None,
+    ) -> SimulationResult:
+        """Run Python simulation code in an isolated subprocess.
+
+        The executed code receives ``parameters`` and ``output_dir`` globals. If it assigns
+        a JSON-serializable value to ``result``, that value is returned through MCP.
         """
-        logs = []
-        result = {}
-        
-        # Create a string buffer to capture stdout for logs
-        log_capture = StringIO()
-        
-        # Create a safe execution environment
-        local_vars = {
-            "gs": self.gs,
-            "parameters": parameters or {},
-            "result": result,
-        }
-        
-        # Save original stdout and redirect to our capture
-        original_stdout = sys.stdout
-        sys.stdout = log_capture
-        
+        timeout = timeout_seconds or self.default_timeout_seconds
+        if timeout <= 0:
+            raise ValueError("timeout_seconds must be greater than zero")
+
+        run_dir = self._prepare_run_dir(output_dir)
+        user_code_path = run_dir / "simulation.py"
+        runner_path = run_dir / "_genesis_mcp_runner.py"
+        user_code_path.write_text(code, encoding="utf-8")
+        runner_path.write_text(self._runner_source(), encoding="utf-8")
+
+        env = os.environ.copy()
+        env["GENESIS_MCP_PARAMETERS"] = json.dumps(parameters or {})
+        env["GENESIS_MCP_USER_CODE"] = str(user_code_path)
+        env["GENESIS_MCP_OUTPUT_DIR"] = str(run_dir)
+        env["PYTHONUNBUFFERED"] = "1"
+
+        cwd_path = Path(cwd).expanduser().resolve() if cwd else run_dir
+        logger.debug("Running Genesis simulation in %s", run_dir)
+
         try:
-            # Execute the simulation code
-            exec(code, local_vars, local_vars)
-            
-            # Extract any results assigned to the result variable
-            if "result" in local_vars:
-                result = local_vars["result"]
-                
-            # Get the logs
-            logs = log_capture.getvalue().splitlines()
-            
-            return SimulationResult(
-                result=result,
-                logs=logs
+            completed = subprocess.run(
+                [self.python_executable, str(runner_path)],
+                cwd=str(cwd_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
             )
-            
-        except Exception as e:
-            logs.append(f"Error: {str(e)}")
-            logs.append(traceback.format_exc())
-            logger.exception("Error running simulation")
-            
+        except OSError as exc:
             return SimulationResult(
-                result={"error": str(e)},
-                logs=logs
+                result={"error": str(exc)},
+                logs=[],
+                stderr=[],
+                returncode=None,
+                timed_out=False,
+                output_dir=str(run_dir),
             )
-            
-        finally:
-            # Restore stdout
-            sys.stdout = original_stdout
-    
-    def get_world_info(self) -> Dict[str, Any]:
-        """Get information about the Genesis World API.
-        
-        Returns:
-            Dictionary with information about available modules, classes, and functions
-        """
-        world_info = {
-            "version": getattr(self.gs, "__version__", "unknown"),
-            "modules": {},
+        except subprocess.TimeoutExpired as exc:
+            logs = self._split_lines(exc.stdout)
+            stderr = self._split_lines(exc.stderr)
+            return SimulationResult(
+                result={"error": f"Simulation timed out after {timeout} seconds"},
+                logs=logs,
+                stderr=stderr,
+                returncode=None,
+                timed_out=True,
+                output_dir=str(run_dir),
+            )
+
+        parsed_payload, logs = self._extract_payload(completed.stdout)
+        stderr = self._split_lines(completed.stderr)
+
+        if parsed_payload is None:
+            if completed.returncode == 0:
+                result = {}
+            else:
+                result = {
+                    "error": "Simulation process exited before reporting a structured result"
+                }
+        elif "error" in parsed_payload:
+            result = {
+                "error": parsed_payload["error"],
+                "traceback": parsed_payload.get("traceback"),
+            }
+        else:
+            result = parsed_payload.get("result", {})
+
+        return SimulationResult(
+            result=result,
+            logs=logs,
+            stderr=stderr,
+            returncode=completed.returncode,
+            timed_out=False,
+            output_dir=str(run_dir),
+        )
+
+    def run_basic_scene(
+        self,
+        steps: int = 60,
+        backend: str = "cpu",
+        show_viewer: bool = False,
+        timeout_seconds: int | None = None,
+        output_dir: str | None = None,
+    ) -> SimulationResult:
+        """Run a tiny current-API Genesis scene as a smoke test."""
+        return self.run_simulation(
+            code=self.basic_scene_code(steps=steps, backend=backend, show_viewer=show_viewer),
+            timeout_seconds=timeout_seconds,
+            output_dir=output_dir,
+        )
+
+    def get_world_info(self) -> dict[str, Any]:
+        """Return curated information about the modern Genesis World API."""
+        genesis, import_error = self._import_genesis()
+        info: dict[str, Any] = {
+            "name": "Genesis World",
+            "target_package": "genesis-world>=1.2.0",
+            "installed": genesis is not None,
+            "version": getattr(genesis, "__version__", None) if genesis else None,
+            "import_error": import_error,
+            "core_workflow": [
+                "import genesis as gs",
+                "gs.init(backend=gs.cpu, logging_level='warning')",
+                "scene = gs.Scene(show_viewer=False)",
+                "scene.add_entity(gs.morphs.Plane())",
+                "scene.add_entity(gs.morphs.Box(...))",
+                "scene.build()",
+                "scene.step()",
+                "gs.destroy()",
+            ],
+            "mcp_tools": [
+                "get_genesis_info",
+                "run_simulation",
+                "run_basic_scene",
+            ],
+            "resources": [
+                "world_info://overview",
+                "world_info://capabilities",
+                "world_info://api",
+                "world_info://examples",
+            ],
             "examples": self._get_examples(),
         }
-        
-        # Collect module information
-        for name, obj in inspect.getmembers(self.gs):
-            if name.startswith("_"):
-                continue
-                
-            if inspect.ismodule(obj):
-                module_info = self._get_module_info(obj)
-                if module_info:
-                    world_info["modules"][name] = module_info
-            elif inspect.isclass(obj):
-                world_info["classes"] = world_info.get("classes", {})
-                world_info["classes"][name] = self._get_class_info(obj)
-            elif inspect.isfunction(obj):
-                world_info["functions"] = world_info.get("functions", {})
-                world_info["functions"][name] = self._get_function_info(obj)
-                
-        return world_info
-    
-    def _get_module_info(self, module) -> Dict[str, Any]:
-        """Extract information about a module."""
-        info = {
-            "doc": inspect.getdoc(module),
-            "classes": {},
-            "functions": {}
-        }
-        
-        for name, obj in inspect.getmembers(module):
-            if name.startswith("_"):
-                continue
-                
-            if inspect.isclass(obj):
-                info["classes"][name] = self._get_class_info(obj)
-            elif inspect.isfunction(obj):
-                info["functions"][name] = self._get_function_info(obj)
-                
+
+        if genesis is not None:
+            info["available_backends"] = [
+                name
+                for name in ("cpu", "gpu", "cuda", "metal", "amdgpu")
+                if hasattr(genesis, name)
+            ]
+            morphs = getattr(genesis, "morphs", None)
+            if morphs is not None:
+                info["common_morphs"] = [
+                    name
+                    for name in (
+                        "Plane",
+                        "Box",
+                        "Sphere",
+                        "Cylinder",
+                        "Mesh",
+                        "MJCF",
+                        "URDF",
+                        "USD",
+                        "Terrain",
+                        "Drone",
+                    )
+                    if hasattr(morphs, name)
+                ]
+
         return info
-    
-    def _get_class_info(self, cls) -> Dict[str, Any]:
-        """Extract information about a class."""
-        return {
-            "doc": inspect.getdoc(cls),
-            "methods": {
-                name: self._get_function_info(method)
-                for name, method in inspect.getmembers(cls, inspect.isfunction)
-                if not name.startswith("_")
-            }
-        }
-    
-    def _get_function_info(self, func) -> Dict[str, Any]:
-        """Extract information about a function."""
-        sig = inspect.signature(func)
-        
-        return {
-            "doc": inspect.getdoc(func),
-            "signature": str(sig),
-            "parameters": {
-                name: {
-                    "default": str(param.default) if param.default is not inspect.Parameter.empty else None,
-                    "annotation": str(param.annotation) if param.annotation is not inspect.Parameter.empty else None,
+
+    def format_world_info(self, name: str) -> str:
+        """Format a world_info MCP resource."""
+        if name == "overview":
+            return (
+                "Genesis World is a Pythonic physical AI simulation platform. "
+                "Current Genesis scripts initialize with gs.init(), create a gs.Scene, "
+                "add entities through gs.morphs, call scene.build(), and then advance "
+                "the simulation with scene.step()."
+            )
+
+        if name == "capabilities":
+            return "\n".join(
+                [
+                    "Modernized Genesis MCP capabilities:",
+                    "- Execute Genesis scripts in an isolated subprocess.",
+                    "- Pass JSON parameters into scripts as a parameters global.",
+                    "- Preserve generated artifacts in an output_dir global.",
+                    "- Expose curated current Genesis World API guidance.",
+                    "- Provide a small run_basic_scene smoke-test tool.",
+                ]
+            )
+
+        if name == "api":
+            return json.dumps(self.get_world_info(), indent=2, ensure_ascii=False)
+
+        if name == "examples":
+            examples = [
+                {
+                    "name": example["name"],
+                    "description": example["description"],
+                    "code": example["code"],
                 }
-                for name, param in sig.parameters.items()
-            }
-        }
-    
-    def _get_examples(self) -> List[Dict[str, str]]:
-        """Get example simulations."""
+                for example in self._get_examples()
+            ]
+            return json.dumps(examples, indent=2, ensure_ascii=False)
+
+        return f"No Genesis World MCP resource is available for {name!r}."
+
+    def basic_scene_code(
+        self,
+        steps: int = 60,
+        backend: str = "cpu",
+        show_viewer: bool = False,
+    ) -> str:
+        """Return a small Genesis 1.x scene using the current Scene API."""
+        safe_steps = max(1, int(steps))
+        safe_backend = backend if backend in {"cpu", "gpu", "cuda", "metal", "amdgpu"} else "cpu"
+        return textwrap.dedent(
+            f"""
+            import genesis as gs
+
+            backend = getattr(gs, {safe_backend!r})
+            gs.init(backend=backend, logging_level="warning")
+
+            scene = gs.Scene(
+                sim_options=gs.options.SimOptions(dt=0.01),
+                show_viewer={bool(show_viewer)!r},
+            )
+            scene.add_entity(gs.morphs.Plane())
+            box = scene.add_entity(
+                gs.morphs.Box(
+                    size=(0.08, 0.08, 0.08),
+                    pos=(0.0, 0.0, 0.5),
+                )
+            )
+
+            scene.build()
+            for _ in range({safe_steps}):
+                scene.step()
+
+            box_position = box.get_pos()
+            if hasattr(box_position, "detach"):
+                box_position = box_position.detach().cpu().tolist()
+
+            result = {{
+                "genesis_version": gs.__version__,
+                "backend": {safe_backend!r},
+                "steps": {safe_steps},
+                "box_position": box_position,
+            }}
+
+            gs.destroy()
+            """
+        ).strip()
+
+    def franka_scene_code(
+        self,
+        steps: int = 100,
+        backend: str = "cpu",
+        show_viewer: bool = False,
+    ) -> str:
+        """Return the current Hello Genesis-style Franka scene."""
+        safe_steps = max(1, int(steps))
+        safe_backend = backend if backend in {"cpu", "gpu", "cuda", "metal", "amdgpu"} else "cpu"
+        return textwrap.dedent(
+            f"""
+            import genesis as gs
+
+            backend = getattr(gs, {safe_backend!r})
+            gs.init(backend=backend, logging_level="warning")
+
+            scene = gs.Scene(
+                viewer_options=gs.options.ViewerOptions(
+                    camera_pos=(3.5, 0.0, 2.5),
+                    camera_lookat=(0.0, 0.0, 0.5),
+                    camera_fov=40,
+                ),
+                show_viewer={bool(show_viewer)!r},
+            )
+            scene.add_entity(gs.morphs.Plane())
+            franka = scene.add_entity(
+                gs.morphs.MJCF(file="xml/franka_emika_panda/panda.xml")
+            )
+
+            scene.build()
+            for _ in range({safe_steps}):
+                scene.step()
+
+            qpos = franka.get_qpos()
+            if hasattr(qpos, "detach"):
+                qpos = qpos.detach().cpu().tolist()
+
+            result = {{
+                "genesis_version": gs.__version__,
+                "backend": {safe_backend!r},
+                "steps": {safe_steps},
+                "franka_qpos": qpos,
+            }}
+
+            gs.destroy()
+            """
+        ).strip()
+
+    def _get_examples(self) -> list[dict[str, str]]:
         return [
             {
-                "name": "Basic Simulation",
-                "description": "A simple simulation of a world with moving agents",
-                "code": """
-# Create a simple world with agents
-world = gs.World()
-agent = gs.Agent(position=(0, 0))
-world.add_agent(agent)
-
-# Run the simulation for 10 steps
-for step in range(10):
-    agent.move(direction="north", distance=1)
-    world.step()
-    print(f"Step {step}: Agent at position {agent.position}")
-
-# Return final world state
-result = {
-    "world_state": world.get_state(),
-    "agent_positions": [a.position for a in world.agents]
-}
-"""
+                "name": "Falling Box Scene",
+                "description": "A compact CPU smoke test that uses gs.Scene and gs.morphs.Box.",
+                "code": self.basic_scene_code(steps=60, backend="cpu", show_viewer=False),
             },
             {
-                "name": "Resource Collection Simulation",
-                "description": "Agents collecting resources in a world",
-                "code": """
-# Create a world with resources
-world = gs.World()
-
-# Add resources to the world
-for i in range(5):
-    resource = gs.Resource(position=(i*5, i*5), type="food", quantity=10)
-    world.add_resource(resource)
-
-# Add agents with different strategies
-collector_agent = gs.Agent(position=(0, 0), type="collector")
-explorer_agent = gs.Agent(position=(10, 10), type="explorer")
-world.add_agent(collector_agent)
-world.add_agent(explorer_agent)
-
-# Run simulation
-for step in range(20):
-    # Agents follow their strategies
-    for agent in world.agents:
-        if agent.type == "collector":
-            # Collectors move toward nearest resource
-            nearest = world.find_nearest_resource(agent.position)
-            if nearest:
-                direction = world.get_direction(agent.position, nearest.position)
-                agent.move(direction=direction, distance=1)
-                # Collect if at resource
-                if agent.position == nearest.position:
-                    agent.collect(nearest, quantity=1)
-        elif agent.type == "explorer":
-            # Explorers move randomly
-            direction = ["north", "east", "south", "west"][step % 4]
-            agent.move(direction=direction, distance=2)
-    
-    # Step the world forward
-    world.step()
-    print(f"Step {step}: Collector has {collector_agent.inventory}, Explorer has {explorer_agent.inventory}")
-
-# Return results
-result = {
-    "steps": step + 1,
-    "collector_inventory": collector_agent.inventory,
-    "explorer_inventory": explorer_agent.inventory,
-    "remaining_resources": [
-        {"position": r.position, "quantity": r.quantity}
-        for r in world.resources
-    ]
-}
-"""
-            }
+                "name": "Hello Franka Scene",
+                "description": "A current Genesis World hello-world scene with a Franka arm.",
+                "code": self.franka_scene_code(steps=100, backend="cpu", show_viewer=False),
+            },
         ]
+
+    def _import_genesis(self) -> tuple[Any | None, str | None]:
+        try:
+            return importlib.import_module("genesis"), None
+        except Exception as exc:  # pragma: no cover - exact local dependency errors vary.
+            return None, str(exc)
+
+    def _prepare_run_dir(self, output_dir: str | None) -> Path:
+        if output_dir:
+            run_dir = Path(output_dir).expanduser().resolve()
+            run_dir.mkdir(parents=True, exist_ok=True)
+            return run_dir
+
+        return Path(tempfile.mkdtemp(prefix="genesis-mcp-")).resolve()
+
+    def _extract_payload(self, stdout: str | bytes | None) -> tuple[dict[str, Any] | None, list[str]]:
+        payload: dict[str, Any] | None = None
+        logs: list[str] = []
+
+        for line in self._split_lines(stdout):
+            if line.startswith(RESULT_PREFIX):
+                raw_payload = line[len(RESULT_PREFIX) :]
+                try:
+                    payload = json.loads(raw_payload)
+                except json.JSONDecodeError:
+                    logs.append(line)
+                continue
+            logs.append(line)
+
+        return payload, logs
+
+    def _split_lines(self, value: str | bytes | None) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        return value.splitlines()
+
+    def _runner_source(self) -> str:
+        return textwrap.dedent(
+            f"""
+            import json
+            import os
+            import pathlib
+            import sys
+            import traceback
+
+            RESULT_PREFIX = {RESULT_PREFIX!r}
+
+
+            def _json_safe(value):
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    return value
+                if isinstance(value, dict):
+                    return {{str(key): _json_safe(item) for key, item in value.items()}}
+                if isinstance(value, (list, tuple, set)):
+                    return [_json_safe(item) for item in value]
+                if isinstance(value, pathlib.Path):
+                    return str(value)
+                if hasattr(value, "detach"):
+                    value = value.detach().cpu()
+                if hasattr(value, "tolist"):
+                    return value.tolist()
+                if hasattr(value, "item"):
+                    return value.item()
+                return repr(value)
+
+
+            parameters = json.loads(os.environ.get("GENESIS_MCP_PARAMETERS", "{{}}"))
+            output_dir = pathlib.Path(os.environ["GENESIS_MCP_OUTPUT_DIR"])
+            user_code_path = pathlib.Path(os.environ["GENESIS_MCP_USER_CODE"])
+
+            namespace = {{
+                "__name__": "__genesis_mcp_simulation__",
+                "__file__": str(user_code_path),
+                "parameters": parameters,
+                "output_dir": output_dir,
+                "result": {{}},
+            }}
+
+            try:
+                code = user_code_path.read_text(encoding="utf-8")
+                exec(compile(code, str(user_code_path), "exec"), namespace, namespace)
+                payload = {{"result": _json_safe(namespace.get("result", {{}}))}}
+                print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False))
+            except BaseException as exc:
+                payload = {{"error": str(exc), "traceback": traceback.format_exc()}}
+                print(RESULT_PREFIX + json.dumps(payload, ensure_ascii=False))
+                sys.exit(1)
+            finally:
+                genesis_module = sys.modules.get("genesis")
+                if genesis_module is not None and hasattr(genesis_module, "destroy"):
+                    try:
+                        genesis_module.destroy()
+                    except Exception:
+                        pass
+            """
+        ).strip()

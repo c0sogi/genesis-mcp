@@ -1,51 +1,38 @@
 #!/usr/bin/env python3
-"""Genesis MCP client using stdio transport."""
+"""Example MCP client for the Genesis World stdio server."""
 
 import asyncio
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-async def main():
-    # Start the server process with stdio transport
-    print("Starting Genesis MCP server with stdio transport...")
-    server_process = subprocess.Popen(
-        ["python", "server.py"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1
-    )
-    
-    # Create an MCP session with stdio transport
-    async with stdio_client(
-        StdioServerParameters(command="uv", args=["run", "server.py"])
-    ) as (read, write):
-          async with ClientSession(read, write) as session:
+
+async def main() -> None:
+    server = StdioServerParameters(command="uv", args=["run", "genesis-mcp"])
+
+    async with stdio_client(server) as (read, write):
+        async with ClientSession(read, write) as session:
             await session.initialize()
-            # List available tools
-            print("Available tools:", session.list_tools())
-            
-            # Read the genesis_example.py file
-            example_path = Path("examples/genesis_example.py")
-            if example_path.exists():
-                with open(example_path, "r") as f:
-                    code = f.read()
-                
-                # Run the simulation
-                print("Running Genesis World simulation...")
-                result = session.call_tool(
-                    "run_simulation",
-                    inputs={"code": code, "parameters": {}}
-                )
-                print("Simulation complete!", result)
-                
-            else:
-                print(f"Error: Could not find example file at {example_path}")
-                    
-asyncio.run(main())
+
+            tools = await session.list_tools()
+            print("Available tools:", [tool.name for tool in tools.tools])
+
+            example_path = Path(__file__).with_name("genesis_example.py")
+            code = example_path.read_text(encoding="utf-8")
+
+            print("Running Genesis World simulation...")
+            result = await session.call_tool(
+                "run_simulation",
+                arguments={
+                    "code": code,
+                    "parameters": {"backend": "cpu", "steps": 60, "show_viewer": False},
+                    "timeout_seconds": 120,
+                },
+            )
+            print("Simulation complete:")
+            print(result)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
